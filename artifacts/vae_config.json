@@ -1,0 +1,12 @@
+{
+  "model": "vae",
+  "device": "mps",
+  "seed": 2026,
+  "threads": 4,
+  "epochs": 180,
+  "patience": 25,
+  "interval": 15,
+  "batch_size": 64,
+  "torch_version": "2.15.0",
+  "beta": 0.012
+}

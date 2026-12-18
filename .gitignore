@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+*.pyc
+.idea/
+checkpoints/
+.training/
+artifacts-original/
+
+artifacts/tensorboard/
+data/ARTISTS.md
