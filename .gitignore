@@ -10,3 +10,4 @@ artifacts-original/
 
 artifacts/tensorboard/
 data/ARTISTS.md
+.ruff_cache/

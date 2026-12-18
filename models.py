@@ -1,24 +1,32 @@
 """Image loading and convolutional models for 32 × 32 RGB sprites."""
-import csv
+import hashlib
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 import torch
+from PIL import Image
 from torch import nn
+
+from dataset import SPLITS, image_path, read_split
 
 LATENT_DIM = 32
 
 
-def load_images(root: Path):
-    with (root / "data/split.csv").open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
+def load_images(root: Path, splits: set[str] | None = None) -> tuple[list[dict[str, str]], torch.Tensor]:
+    if splits is not None and (not splits or not splits <= SPLITS):
+        raise ValueError('Invalid split selection')
+    rows = [r for r in read_split(root) if splits is None or r['split'] in splits]
     images = []
     for row in rows:
-        with Image.open(root / row["path"]) as img:
-            rgb = np.asarray(img.convert("RGB"))
-            if rgb.shape != (32, 32, 3):
-                raise ValueError(f"Unexpected image shape at {row['path']}")
+        path = image_path(root, row['path'])
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {row['path']}. Run collect_data.py first.")
+        with Image.open(path) as img:
+            if img.size != (32, 32) or img.mode != 'RGB':
+                raise ValueError(f"Expected a 32 x 32 RGB image at {row['path']}")
+            rgb = np.asarray(img)
+            if hashlib.sha256(rgb.tobytes()).hexdigest() != row['sha256']:
+                raise ValueError(f"Pixel checksum mismatch at {row['path']}")
             images.append(rgb)
     x = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float()
     return rows, x.div_(127.5).sub_(1)

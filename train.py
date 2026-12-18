@@ -11,10 +11,17 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
-from torchvision.utils import make_grid
 from torchvision.transforms.functional import to_pil_image
+from torchvision.utils import make_grid
 
-from models import Discriminator, Generator, LATENT_DIM, VAE, initialize_dcgan, load_images
+from models import (
+    LATENT_DIM,
+    VAE,
+    Discriminator,
+    Generator,
+    initialize_dcgan,
+    load_images,
+)
 from split_data import split_data
 
 ROOT = Path(__file__).resolve().parent
@@ -30,9 +37,11 @@ def vae_terms(model, images, noise=None):
 
 @torch.inference_mode()
 def evaluate_vae(model, images, noise, batch_size):
+    if not len(images) or noise.shape != (len(images), LATENT_DIM):
+        raise ValueError("Expected one noise vector per image")
     model.eval()
     total = images.new_zeros(3)
-    for x, eps in zip(images.split(batch_size), noise.split(batch_size)):
+    for x, eps in zip(images.split(batch_size), noise.split(batch_size), strict=True):
         total += len(x) * torch.stack(vae_terms(model, x, eps))
     return (total / len(images)).tolist()
 
@@ -86,15 +95,14 @@ def fit(name, datasets, args):
     random.seed(seed)
     np.random.seed(seed)
     device = datasets["train"].device
-    artifacts = ROOT / "artifacts"
+    artifacts = args.artifacts
     fixed_rng = torch.Generator().manual_seed(seed + 11)
     fixed_z = torch.randn(64, LATENT_DIM, generator=fixed_rng).to(device)
     model = (VAE() if name == "vae" else Generator()).to(device, memory_format=torch.channels_last)
     if name == "vae":
         optim = torch.optim.Adam(model.parameters(), lr=0.001)
-        eval_noise = {split: torch.randn(len(datasets[split]), LATENT_DIM,
-                                         generator=fixed_rng).to(device) for split in ("val", "test")}
-        keys = [f"{split}_{metric}" for split in ("train", "val", "test")
+        eval_noise = torch.randn(len(datasets["val"]), LATENT_DIM, generator=fixed_rng).to(device)
+        keys = [f"{split}_{metric}" for split in ("train", "val")
                 for metric in ("loss", "recon", "kl")]
     else:
         model.apply(initialize_dcgan)
@@ -127,8 +135,7 @@ def fit(name, datasets, args):
             values = (total / len(train)).tolist()
             seconds = time.perf_counter() - tic
             if name == "vae":
-                for split in ("val", "test"):
-                    values.extend(evaluate_vae(model, datasets[split], eval_noise[split], args.batch_size))
+                values.extend(evaluate_vae(model, datasets["val"], eval_noise, args.batch_size))
             metrics = dict(zip(keys, values, strict=True))
             if not all(np.isfinite(v) for v in values):
                 raise FloatingPointError(f"Nonfinite {name} metric in epoch {epoch}")
@@ -162,18 +169,26 @@ def main():
     parser.add_argument("--interval", type=int, help="Override the model-specific checkpoint interval")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--checkpoints", type=Path, default=ROOT / ".training/checkpoints")
+    parser.add_argument("--artifacts", type=Path, default=ROOT / "artifacts")
     args = parser.parse_args()
+    for key in ("epochs", "interval", "batch_size", "threads", "patience"):
+        value = getattr(args, key)
+        if value is not None and value < 1:
+            parser.error(f"--{key.replace('_', '-')} must be positive")
+    if not 0 <= args.seed < 2**32:
+        parser.error("--seed must be an unsigned 32-bit integer")
     args.checkpoints.mkdir(parents=True, exist_ok=True)
-    (ROOT / "artifacts/grids").mkdir(parents=True, exist_ok=True)
+    (args.artifacts / "grids").mkdir(parents=True, exist_ok=True)
     if not (ROOT / "data/split.csv").exists():
         split_data(ROOT)
     torch.set_num_threads(args.threads)
     device = args.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-    rows, x = load_images(ROOT)
+    splits = {"train"} if args.model == "gan" else {"train", "val"}
+    rows, x = load_images(ROOT, splits=splits)
     datasets = {s: x[[i for i, r in enumerate(rows) if r["split"] == s]].to(
-        device, memory_format=torch.channels_last) for s in ("train", "val", "test")}
+        device, memory_format=torch.channels_last) for s in splits}
     names = ("vae", "gan") if args.model == "both" else (args.model,)
     for name in names:
         if any(args.checkpoints.glob(f"{name}_e*.pt")):
@@ -184,9 +199,9 @@ def main():
             run.epochs = 180 if name == "vae" else 100
         if run.interval is None:
             run.interval = 15 if name == "vae" else 10
-        settings = {k: v for k, v in vars(run).items() if k != "checkpoints"}
+        settings = {k: v for k, v in vars(run).items() if k not in ("checkpoints", "artifacts")}
         settings.update(model=name, device=device, torch_version=str(torch.__version__), beta=BETA)
-        (ROOT / f"artifacts/{name}_config.json").write_text(json.dumps(settings, indent=2))
+        (run.artifacts / f"{name}_config.json").write_text(json.dumps(settings, indent=2))
         fit(name, datasets, run)
 
 

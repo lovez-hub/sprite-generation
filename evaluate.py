@@ -2,13 +2,15 @@
 import argparse
 import json
 import shutil
+import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
-from torchmetrics.image.fid import FrechetInceptionDistance
 from torch.utils.tensorboard import SummaryWriter
+from torchmetrics.image.fid import FrechetInceptionDistance
 
-from models import Generator, LATENT_DIM, VAE, load_images
+from models import LATENT_DIM, VAE, Generator, load_images
 
 ROOT = Path(__file__).resolve().parent
 
@@ -56,41 +58,67 @@ def load_model(kind, file):
     return model.eval()
 
 
+def candidates(options: argparse.Namespace) -> dict[str, list[tuple[int, Path]]]:
+    models = {}
+    if options.saved:
+        summary = json.loads((options.artifacts / "evaluation.json").read_text())
+    for kind in ("vae", "gan"):
+        if options.saved:
+            files = [(summary["models"][kind]["epoch"], options.artifacts / f"{kind}.pt")]
+        else:
+            files = sorted((int(file.stem.split("_e")[-1]), file)
+                           for file in options.checkpoints.glob(f"{kind}_e*.pt"))
+        if not files or any(not path.is_file() for _, path in files):
+            raise FileNotFoundError(f"No {kind} checkpoints available")
+        models[kind] = files
+    return models
+
+
+def publish(artifacts: Path, selected: dict[str, Path], results: dict) -> None:
+    report = json.dumps(results, indent=2, allow_nan=False) + "\n"
+    with tempfile.TemporaryDirectory(dir=artifacts) as temporary:
+        pending = Path(temporary)
+        for kind, file in selected.items():
+            shutil.copyfile(file, pending / f"{kind}.pt")
+        (pending / "evaluation.json").write_text(report, encoding="utf-8")
+        for name in ("vae.pt", "gan.pt", "evaluation.json"):
+            (pending / name).replace(artifacts / name)
+
+
 @torch.inference_mode()
-def evaluate(options):
+def evaluate(options: argparse.Namespace) -> dict:
+    if options.threads < 1:
+        raise ValueError("threads must be positive")
+    files = candidates(options)
     torch.set_num_threads(options.threads)
-    rows, images = load_images(ROOT)
+    rows, images = load_images(ROOT, splits={"val", "test"})
     validation = images_for_split(rows, images, "val")
     test = images_for_split(rows, images, "test")
     validation_fid = prepare_fid(validation, 64, options.weights)
     z = noise(len(validation), 806)
-    artifacts = ROOT / "artifacts"
-    artifacts.mkdir(exist_ok=True)
-    results = dict(n_val=len(validation), n_test=len(test), selection=[], models={})
-    with SummaryWriter(str(artifacts / "tensorboard/evaluation")) as writer:
-        for kind in ("vae", "gan"):
-            candidates = sorted(options.checkpoints.glob(f"{kind}_e*.pt"))
-            if not candidates:
-                raise FileNotFoundError(f"No {kind} checkpoints in {options.checkpoints}")
-            best = None
-            for file in candidates:
-                epoch = int(file.stem.split("_e")[-1])
+    results = {"n_val": len(validation), "n_test": len(test), "selection": [], "models": {}}
+    selected = {}
+    tracker = nullcontext() if options.saved else SummaryWriter(str(options.artifacts / "tensorboard/evaluation"))
+    with tracker as writer:
+        for kind, entries in files.items():
+            scores = []
+            for epoch, file in entries:
                 model = load_model(kind, file)
                 fid = score(validation_fid, generate(model, kind, z))
                 if not torch.isfinite(torch.tensor(fid)):
                     raise ValueError(f"Nonfinite FID for {file}")
-                results["selection"].append(dict(model=kind, epoch=epoch, val_fid64=fid))
-                writer.add_scalar(f"{kind}/val_fid64", fid, epoch)
+                scores.append((fid, epoch, file))
+                results["selection"].append({"model": kind, "epoch": epoch, "val_fid64": fid})
+                if writer:
+                    writer.add_scalar(f"{kind}/val_fid64", fid, epoch)
                 print(f"{kind} epoch {epoch} val FID-64 {fid:.4f}", flush=True)
-                if best is None or fid < best[0]:
-                    best = (fid, epoch, file)
-            fid, epoch, file = best
-            shutil.copyfile(file, artifacts / f"{kind}.pt")
-            results["models"][kind] = dict(epoch=epoch, val_fid64=fid)
+            fid, epoch, file = min(scores)
+            selected[kind] = file
+            results["models"][kind] = {"epoch": epoch, "val_fid64": fid}
         z_test = noise(len(test), 1093)
         samples = {}
         for kind, values in results["models"].items():
-            model = load_model(kind, artifacts / f"{kind}.pt")
+            model = load_model(kind, selected[kind])
             samples[kind] = generate(model, kind, z_test)
             if kind == "vae":
                 recon = torch.cat([model.decode(model.encode(batch)[0]) for batch in test.split(32)])
@@ -99,10 +127,17 @@ def evaluate(options):
             test_fid = prepare_fid(test, dimensions, options.weights)
             for kind, samples_for_model in samples.items():
                 fid = score(test_fid, samples_for_model)
+                if not torch.isfinite(torch.tensor(fid)):
+                    raise ValueError(f"Nonfinite test FID-{dimensions} for {kind}")
                 results["models"][kind][f"test_fid{dimensions}"] = fid
-                writer.add_scalar(f"{kind}/test_fid{dimensions}", fid, results["models"][kind]["epoch"])
+                if writer:
+                    writer.add_scalar(f"{kind}/test_fid{dimensions}", fid, results["models"][kind]["epoch"])
                 print(f"{kind} test FID-{dimensions} {fid:.4f}", flush=True)
-    (artifacts / "evaluation.json").write_text(json.dumps(results, indent=2, allow_nan=False) + "\n")
+    if options.saved:
+        print(json.dumps(results["models"], indent=2, allow_nan=False))
+    else:
+        publish(options.artifacts, selected, results)
+    return results
 
 
 if __name__ == "__main__":
@@ -110,4 +145,6 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoints", type=Path, default=ROOT / ".training/checkpoints")
     parser.add_argument("--weights", type=Path, help="Local torch-fidelity Inception weights")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--artifacts", type=Path, default=ROOT / "artifacts")
+    parser.add_argument("--saved", action="store_true", help="Re-evaluate saved models without writing results")
     evaluate(parser.parse_args())

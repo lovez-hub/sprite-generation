@@ -12,14 +12,19 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image
 
+from dataset import FIELDS, image_path
+
 COMMIT = "a6ea1655db5c044829d9eea19a232fa6fcac87b0"
 URL = f"https://codeload.github.com/crawl/tiles/zip/{COMMIT}"
 ROOT = Path(__file__).resolve().parent
 RELEASE = "releases/Nov-2015"
 CLASSES = {"mon": "monster", "item": "item"}
-VARIANTS = set(("red green blue yellow black white grey gray cyan magenta gold golden "
-                "silver copper pink purple orange brown dark light metallic metal "
-                "north south west east left right shell").split())
+VARIANTS = {
+    "red", "green", "blue", "yellow", "black", "white", "grey", "gray", "cyan",
+    "magenta", "gold", "golden", "silver", "copper", "pink", "purple", "orange",
+    "brown", "dark", "light", "metallic", "metal", "north", "south", "west",
+    "east", "left", "right", "shell",
+}
 
 
 def family_key(path):
@@ -58,9 +63,12 @@ def collect(archive, dest):
             if not name.startswith(prefix) or not name.lower().endswith(".png"):
                 continue
             tile = PurePosixPath(name[len(prefix):])
+            if tile.is_absolute() or '..' in tile.parts or '\\' in str(tile):
+                raise ValueError(f"Invalid archive path: {tile}")
             if tile.parts[0] not in CLASSES:
                 continue
-            original = Image.open(io.BytesIO(source.read(name))).convert("RGBA")
+            with Image.open(io.BytesIO(source.read(name))) as image:
+                original = image.convert("RGBA")
             box = original.getchannel("A").getbbox()
             if box is None:
                 continue
@@ -78,18 +86,23 @@ def collect(archive, dest):
             mask = Image.new("L", (32, 32))
             mask.paste(sprite.getchannel("A"), xy)
             path = Path("data/images") / tile
-            (dest / path).parent.mkdir(parents=True, exist_ok=True)
-            canvas.save(dest / path)
-            rows.append(dict(path=path.as_posix(), source=tile.as_posix(),
-                             label=CLASSES[tile.parts[0]], family=family_key(tile),
-                             mask=hashlib.sha256(mask.tobytes()).hexdigest(), sha256=digest))
+            output = image_path(dest, path.as_posix())
+            output.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(output)
+            rows.append({
+                "path": path.as_posix(), "source": tile.as_posix(),
+                "label": CLASSES[tile.parts[0]], "family": family_key(tile),
+                "mask": hashlib.sha256(mask.tobytes()).hexdigest(), "sha256": digest,
+            })
+        if not rows:
+            raise ValueError("No matching sprites in archive")
         (dest / "data/ARTISTS.md").write_bytes(source.read(f"{archive_root}/ARTISTS.md"))
     group_variants(rows)
     with (dest / "data/manifest.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, ["path", "group", "label", "source", "sha256"], extrasaction="ignore")
+        writer = csv.DictWriter(file, FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    print(f"{len(rows)} unique sprites, {len(set(r['group'] for r in rows))} groups")
+    print(f"{len(rows)} unique sprites, {len({r['group'] for r in rows})} groups")
     print(dict(Counter(r["label"] for r in rows)))
 
 
@@ -103,5 +116,6 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "crawl.zip"
-            urllib.request.urlretrieve(URL, archive)
+            with urllib.request.urlopen(URL, timeout=60) as response:
+                archive.write_bytes(response.read())
             collect(archive, options.dest)
