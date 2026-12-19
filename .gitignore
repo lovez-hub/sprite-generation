@@ -9,5 +9,7 @@ checkpoints/
 artifacts-original/
 
 artifacts/tensorboard/
+.evaluation-backup/
+.evaluation-done-*/
 data/ARTISTS.md
 .ruff_cache/

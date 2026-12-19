@@ -1,8 +1,6 @@
 """Select checkpoints on validation FID-64 and report held-out generation metrics."""
 import argparse
 import json
-import shutil
-import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -10,6 +8,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 from torchmetrics.image.fid import FrechetInceptionDistance
 
+from model_bundle import publish, recover, saved_snapshot
 from models import LATENT_DIM, VAE, Generator, load_images
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +22,8 @@ def images_for_split(rows, images, split):
 
 
 def uint8_rgb(images):
+    if not torch.isfinite(images).all():
+        raise ValueError("Images must contain only finite pixel values")
     return images.clamp(-1, 1).add(1).mul(127.5).round().to(torch.uint8)
 
 
@@ -74,21 +75,17 @@ def candidates(options: argparse.Namespace) -> dict[str, list[tuple[int, Path]]]
     return models
 
 
-def publish(artifacts: Path, selected: dict[str, Path], results: dict) -> None:
-    report = json.dumps(results, indent=2, allow_nan=False) + "\n"
-    with tempfile.TemporaryDirectory(dir=artifacts) as temporary:
-        pending = Path(temporary)
-        for kind, file in selected.items():
-            shutil.copyfile(file, pending / f"{kind}.pt")
-        (pending / "evaluation.json").write_text(report, encoding="utf-8")
-        for name in ("vae.pt", "gan.pt", "evaluation.json"):
-            (pending / name).replace(artifacts / name)
-
-
-@torch.inference_mode()
 def evaluate(options: argparse.Namespace) -> dict:
     if options.threads < 1:
         raise ValueError("threads must be positive")
+    if options.saved:
+        with saved_snapshot(options.artifacts) as snapshot:
+            return _evaluate(argparse.Namespace(**(vars(options) | {"artifacts": snapshot})))
+    return _evaluate(options)
+
+
+@torch.inference_mode()
+def _evaluate(options: argparse.Namespace) -> dict:
     files = candidates(options)
     torch.set_num_threads(options.threads)
     rows, images = load_images(ROOT, splits={"val", "test"})
@@ -146,5 +143,11 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=Path, help="Local torch-fidelity Inception weights")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--artifacts", type=Path, default=ROOT / "artifacts")
-    parser.add_argument("--saved", action="store_true", help="Re-evaluate saved models without writing results")
-    evaluate(parser.parse_args())
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--saved", action="store_true", help="Re-evaluate saved models without writing results")
+    mode.add_argument("--recover", action="store_true", help="Restore the last bundle after an interrupted publication")
+    args = parser.parse_args()
+    if args.recover:
+        recover(args.artifacts)
+    else:
+        evaluate(args)

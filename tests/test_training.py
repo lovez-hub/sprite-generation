@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import csv
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -94,3 +95,118 @@ class TrainingTests(unittest.TestCase):
             evaluate.evaluate(options)
         for kind in ('vae', 'gan'):
             self.assertEqual((self.output / f'{kind}.pt').read_bytes(), b'previous')
+
+    def test_nonfinite_images_are_not_converted_to_ordinary_pixels(self):
+        for value in (float('nan'), float('inf'), -float('inf')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'finite'):
+                pixels = self.images.clone()
+                pixels[0, 0, 0, 0] = value
+                evaluate.uint8_rgb(pixels)
+
+    def test_finite_rgb_values_are_clamped_and_rounded(self):
+        samples = torch.tensor([-1.2, -1.0, 0.0, 1.0, 1.2])
+        self.assertEqual(evaluate.uint8_rgb(samples).tolist(), [0, 0, 128, 255, 255])
+
+    def bundle(self):
+        selected = {kind: self.checkpoints / f'{kind}.pt' for kind in ('vae', 'gan')}
+        for kind, file in selected.items():
+            file.write_bytes(f'new {kind}'.encode())
+        return selected
+
+    def test_publication_rolls_back_after_any_failed_replacement(self):
+        selected = self.bundle()
+        previous = {'vae.pt': b'old vae', 'gan.pt': b'old gan', 'evaluation.json': b'{}'}
+        replace = Path.replace
+        for originals in (previous, {}):
+            for failed in previous:
+                with self.subTest(previous=bool(originals), failed=failed), tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp)
+                    for name, old in originals.items():
+                        (target / name).write_bytes(old)
+                    failed_once = False
+
+                    def interrupt(path, dest, reject=target / failed):
+                        nonlocal failed_once
+                        if dest == reject and not failed_once:
+                            failed_once = True
+                            raise OSError('interrupted replacement')
+                        return replace(path, dest)
+
+                    with patch.object(Path, 'replace', interrupt), self.assertRaisesRegex(OSError, 'interrupted'):
+                        evaluate.publish(target, selected, {'test': 1})
+                    self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, originals)
+                    evaluate.publish(target, selected, {'test': 2})
+                    for kind, file in selected.items():
+                        self.assertEqual((target / f'{kind}.pt').read_bytes(), file.read_bytes())
+
+    def test_unfinished_rollback_blocks_readers_and_writers_until_recovery(self):
+        selected = self.bundle()
+        previous = {'vae.pt': b'old vae', 'gan.pt': b'old gan',
+                    'evaluation.json': b'{"models":{"vae":{"epoch":1},"gan":{"epoch":2}}}'}
+        for name, old in previous.items():
+            (self.output / name).write_bytes(old)
+        replace = Path.replace
+        interrupted = False
+
+        def interrupt(path, dest):
+            nonlocal interrupted
+            if dest == self.output / 'gan.pt':
+                interrupted = True
+            if interrupted:
+                raise OSError('disk unavailable')
+            return replace(path, dest)
+
+        with patch.object(Path, 'replace', interrupt), self.assertRaises(OSError):
+            evaluate.publish(self.output, selected, {'test': 1})
+        options = argparse.Namespace(threads=1, saved=True, artifacts=self.output, weights=None)
+        with patch.object(evaluate, 'load_images', side_effect=AssertionError('mixed results')), \
+                self.assertRaisesRegex(RuntimeError, 'recover'):
+            evaluate.evaluate(options)
+        with self.assertRaisesRegex(RuntimeError, 'recover'):
+            evaluate.publish(self.output, selected, {'test': 2})
+        evaluate.recover(self.output)
+        for name, old in previous.items():
+            self.assertEqual((self.output / name).read_bytes(), old)
+        evaluate.publish(self.output, selected, {'test': 3})
+        self.assertEqual((self.output / 'vae.pt').read_bytes(), b'new vae')
+
+    def test_reader_refuses_a_bundle_replaced_during_snapshot(self):
+        selected = self.bundle()
+        evaluate.publish(self.output, selected, {'test': 1})
+        copy = shutil.copyfile
+        updated = False
+
+        def update(src, dest):
+            nonlocal updated
+            result = copy(src, dest)
+            if src == self.output / 'vae.pt' and not updated:
+                updated = True
+                selected['vae'].write_bytes(b'changed')
+                evaluate.publish(self.output, selected, {'test': 2})
+            return result
+
+        with (
+            patch.object(shutil, 'copyfile', update),
+            self.assertRaisesRegex(RuntimeError, 'changed'),
+            evaluate.saved_snapshot(self.output),
+        ):
+            self.fail('accepted files from different runs')
+        with evaluate.saved_snapshot(self.output) as saved:
+            self.assertEqual((saved / 'vae.pt').read_bytes(), b'changed')
+
+    def test_backup_error_leaves_live_files_alone(self):
+        selected = self.bundle()
+        evaluate.publish(self.output, selected, {'test': 1})
+        before = {p.name: p.read_bytes() for p in self.output.iterdir() if p.is_file()}
+        copy = shutil.copyfile
+
+        def stop(src, dest):
+            if src == self.output / 'vae.pt':
+                raise OSError('backup failed')
+            return copy(src, dest)
+
+        with patch.object(shutil, 'copyfile', stop), self.assertRaisesRegex(OSError, 'backup failed'):
+            evaluate.publish(self.output, selected, {'test': 2})
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir() if p.is_file()}, before)
+        with evaluate.saved_snapshot(self.output) as saved:
+            self.assertEqual((saved / 'evaluation.json').read_bytes(), before['evaluation.json'])
